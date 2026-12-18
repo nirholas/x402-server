@@ -1,88 +1,41 @@
-// End-to-end, offline: a paid server + a buyer, wired to a LOCAL stub
-// facilitator so the whole 402 → verify → work → settle → receipt loop runs on
-// your machine with no accounts, keys, or network. This is a learning harness
-// (the package's own tests use the same local-facilitator technique), not a
-// production setup — real deployments point `facilitator` at a live settlement
-// service that moves real funds.
+// The whole x402 v2 loop offline: seller (this package), buyer (the official
+// @x402 client), and the official @x402/evm facilitator running against a
+// SIMULATED Base-mainnet USDC ledger (test/helpers/sim-facilitator.js). The
+// signatures are real; the chain is not. Run from a clone after `npm install`:
 //
-// Run:  node examples/loopback-demo.mjs
+//   node examples/loopback-demo.mjs
 
 import http from 'node:http';
-import { createX402Server } from '@three-ws/x402-server';
+import { createX402Server, generateReceiptKeys, createPqJwsSigner, verifyPqJws } from '../src/index.js';
+import { createSimFacilitator } from '../test/helpers/sim-facilitator.js';
+import { newAccount, officialPayload, header, decodePaymentRequiredHeader, decodePaymentResponseHeader } from '../test/helpers/buyer.js';
 
-const NETWORK = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
-const PAY_TO = 'THREEsynthetic1111111111111111111111111PayTo';
-const FEE_PAYER = 'THREEsynthetic1111111111111111111111FeePayer';
-
-// 1) A local stand-in for the settlement facilitator. It always approves; a real
-//    facilitator verifies the signed payment on-chain and settles it.
-const facilitator = http.createServer((req, res) => {
-	let raw = '';
-	req.on('data', (c) => (raw += c));
-	req.on('end', () => {
-		const body =
-			req.url === '/verify'
-				? { isValid: true, payer: 'BuyerWallet1111111111111111111111111111111' }
-				: { success: true, transaction: 'LOCAL_TX_SIGNATURE', network: NETWORK, payer: 'BuyerWallet1111111111111111111111111111111' };
-		res.setHeader('content-type', 'application/json');
-		res.end(JSON.stringify(body));
-	});
+const sim = createSimFacilitator();
+const keys = generateReceiptKeys();
+const seller = createX402Server({
+	facilitatorClient: sim.client,
+	receipts: { signer: createPqJwsSigner({ kid: 'did:web:localhost#x402-receipts', ...keys }) },
 });
+const payTo = newAccount().address;
+const route = seller.paid(
+	{ price: '10000', payTo: { base: payTo }, publicOrigin: 'http://localhost' },
+	async (_req, res) => res.end(JSON.stringify({ answer: 42 })),
+);
 
-// 2) The paid resource, pointed at the local facilitator.
-async function main() {
-	const facUrl = await listen(facilitator);
-	const server = createX402Server({ facilitator: facUrl });
+const server = http.createServer(route);
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+const url = `http://127.0.0.1:${server.address().port}/answer`;
 
-	const paidHandler = server.paid(
-		{
-			price: '50000', // $0.05 USDC
-			asset: 'usdc',
-			payTo: { solana: PAY_TO },
-			feePayer: FEE_PAYER,
-			description: 'Premium data',
-			onSettled: (receipt) => console.log('  [server] settled tx:', receipt.transaction),
-		},
-		async (req, res, payment) => {
-			console.log('  [server] work runs for payer:', payment.payer);
-			res.json = (o) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(o)); };
-			res.json({ good: 'the premium data', paidBy: payment.payer });
-		},
-	);
+const first = await fetch(url);
+const pr = decodePaymentRequiredHeader(first.headers.get('payment-required'));
+console.log('[buyer] 402:', pr.accepts.map((a) => `${a.amount} of ${a.asset} on ${a.network} to ${a.payTo}`));
 
-	const app = http.createServer(paidHandler);
-	const appUrl = await listen(app);
-	const resource = `${appUrl}/api/premium`;
-
-	// 3) Buyer, round one: no payment → receives the 402 challenge.
-	console.log('\n[buyer] GET with no payment…');
-	const challengeRes = await fetch(resource);
-	const challenge = await challengeRes.json();
-	console.log(`  [buyer] ${challengeRes.status} — accepts ${challenge.accepts.length} lane(s):`,
-		challenge.accepts.map((a) => `${a.extra.name} on ${a.network.split(':')[0]}`).join(', '));
-
-	// 4) Buyer, round two: attach an X-PAYMENT header and retry. (A real buyer
-	//    signs the on-chain payment here — e.g. via @three-ws/x402-fetch. We hand
-	//    the stub facilitator a placeholder payload.)
-	const xPayment = Buffer.from(
-		JSON.stringify({ x402Version: 2, network: NETWORK, payload: { transaction: 'signed-by-buyer-wallet' } }),
-	).toString('base64');
-
-	console.log('\n[buyer] retrying with X-PAYMENT…');
-	const paidRes = await fetch(resource, { headers: { 'x-payment': xPayment } });
-	const good = await paidRes.json();
-	const receipt = JSON.parse(Buffer.from(paidRes.headers.get('x-payment-response'), 'base64').toString());
-
-	console.log(`  [buyer] ${paidRes.status} — good:`, good);
-	console.log('  [buyer] X-PAYMENT-RESPONSE receipt tx:', receipt.transaction);
-
-	facilitator.close();
-	app.close();
-	console.log('\nDone. verify → work → settle → receipt, all local.');
-}
-
-function listen(srv) {
-	return new Promise((resolve) => srv.listen(0, () => resolve(`http://127.0.0.1:${srv.address().port}`)));
-}
-
-main().catch((err) => { console.error(err); process.exit(1); });
+const buyer = newAccount();
+sim.usdc.mint(buyer.address, 1_000_000n);
+const paid = await fetch(url, { headers: { 'PAYMENT-SIGNATURE': header(await officialPayload(pr, buyer)) } });
+const settle = decodePaymentResponseHeader(paid.headers.get('payment-response'));
+console.log('[buyer]', paid.status, await paid.text(), 'tx', settle.transaction);
+const { header: h, payload } = verifyPqJws(settle.extensions['offer-receipt'].info.receipt.signature, keys);
+console.log('[buyer] receipt', h.alg, payload);
+console.log('[chain] payTo balance', sim.usdc.balanceOf(payTo).toString());
+server.close();

@@ -4,22 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>@three-ws/x402-server: The merchant side of x402</title>
-<meta name="description" content="The merchant side of x402 — turn any HTTP endpoint into a paid one. Issue 402 challenges, price SKUs, verify and settle the X-PAYMENT header on Solana and Base, and take a platform fee. Advertise the two main assets — USDC and $THREE — in one challenge.">
+<meta name="description" content="The merchant side of x402 v2 on the official SDK: issue 402 challenges, verify and settle USDC on Solana, Base and Arbitrum through a facilitator, refuse replays, and optionally sign post-quantum (ML-DSA-65) receipts.">
 <link rel="canonical" href="https://nirholas.github.io/x402-server/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="three.ws">
 <meta property="og:title" content="@three-ws/x402-server">
-<meta property="og:description" content="The merchant side of x402 — turn any HTTP endpoint into a paid one. Issue 402 challenges, price SKUs, verify and settle the X-PAYMENT header on Solana and Base, and take a platform fee. Advertise the two main assets — USDC and $THREE — in one challenge.">
+<meta property="og:description" content="The merchant side of x402 v2 on the official SDK: issue 402 challenges, verify and settle USDC on Solana, Base and Arbitrum through a facilitator, refuse replays, and optionally sign post-quantum (ML-DSA-65) receipts.">
 <meta property="og:url" content="https://nirholas.github.io/x402-server/">
 <meta property="og:image" content="https://nirholas.github.io/x402-server/og.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="@three-ws/x402-server">
-<meta name="twitter:description" content="The merchant side of x402 — turn any HTTP endpoint into a paid one. Issue 402 challenges, price SKUs, verify and settle the X-PAYMENT header on Solana and Base, and take a platform fee. Advertise the two main assets — USDC and $THREE — in one challenge.">
+<meta name="twitter:description" content="The merchant side of x402 v2 on the official SDK: issue 402 challenges, verify and settle USDC on Solana, Base and Arbitrum through a facilitator, refuse replays, and optionally sign post-quantum (ML-DSA-65) receipts.">
 <meta name="twitter:image" content="https://nirholas.github.io/x402-server/og.png">
 <meta name="keywords" content="x402, 402, payment-required, paywall, usdc, three, solana, base, eip-3009, merchant, middleware, agent-payments, three.ws, ai-agents">
 <link rel="alternate" type="text/plain" href="llms.txt" title="llms.txt">
 <link rel="icon" href="https://three.ws/three-ws-mcp-icon.svg" type="image/svg+xml">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"@three-ws/x402-server","description":"The merchant side of x402 — turn any HTTP endpoint into a paid one. Issue 402 challenges, price SKUs, verify and settle the X-PAYMENT header on Solana and Base, and take a platform fee. Advertise the two main assets — USDC and $THREE — in one challenge.","codeRepository":"https://github.com/nirholas/x402-server","programmingLanguage":"JavaScript","license":"https://spdx.org/licenses/Apache-2.0.html","version":"0.1.3","url":"https://nirholas.github.io/x402-server/","author":{"@type":"Organization","name":"three.ws","url":"https://three.ws"},"keywords":"x402, 402, payment-required, paywall, usdc, three, solana, base, eip-3009, merchant, middleware, agent-payments, three.ws, ai-agents"}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"@three-ws/x402-server","description":"The merchant side of x402 v2 on the official SDK: issue 402 challenges, verify and settle USDC on Solana, Base and Arbitrum through a facilitator, refuse replays, and optionally sign post-quantum (ML-DSA-65) receipts.","codeRepository":"https://github.com/nirholas/x402-server","programmingLanguage":"JavaScript","license":"https://spdx.org/licenses/Apache-2.0.html","version":"0.1.3","url":"https://nirholas.github.io/x402-server/","author":{"@type":"Organization","name":"three.ws","url":"https://three.ws"},"keywords":"x402, 402, payment-required, paywall, usdc, three, solana, base, eip-3009, merchant, middleware, agent-payments, three.ws, ai-agents"}</script>
 <style>:root{--bg:#fff;--fg:#111418;--mut:#586069;--line:#e3e6ea;--acc:#2563eb;--code:#f4f6f8;--card:#fafbfc}
 @media(prefers-color-scheme:dark){:root{--bg:#0b0d10;--fg:#e8eaed;--mut:#9aa3ad;--line:#232830;--acc:#6ea0ff;--code:#14181d;--card:#10141a}}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
@@ -63,7 +63,7 @@ footer{border-top:1px solid var(--line);color:var(--mut);font-size:14px}
 </div></header>
 <section class="hero">
 <h1>@three-ws/x402-server</h1>
-<p>The merchant side of x402 — turn any HTTP endpoint into a paid one. Issue 402 challenges, price SKUs, verify and settle the X-PAYMENT header on Solana and Base, and take a platform fee. Advertise the two main assets — USDC and $THREE — in one challenge.</p>
+<p>The merchant side of x402 v2 on the official SDK: issue 402 challenges, verify and settle USDC on Solana, Base and Arbitrum through a facilitator, refuse replays, and optionally sign post-quantum (ML-DSA-65) receipts.</p>
 <div class="install" role="group" aria-label="Install command"><code>npm install @three-ws/x402-server</code><button type="button" data-copy="npm install @three-ws/x402-server">Copy</button></div>
 <div class="cta"><a class="pri" href="https://github.com/nirholas/x402-server">View on GitHub</a><a href="https://github.com/nirholas/x402-server/stargazers">Star the repo</a></div>
 </section>

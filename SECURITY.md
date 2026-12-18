@@ -24,7 +24,7 @@ Reviewed 2026-12-10 against NIST FIPS 203 (ML-KEM), FIPS 204 (ML-DSA) and FIPS 2
 | Area | What this repository uses | Quantum status |
 |---|---|---|
 | Transport (Node.js) | TLS comes from the OpenSSL bundled with Node. `engines.node` is `^22.20.0 \|\| >=24.5.0`. | Node 22.20+ and 24.5+ bundle OpenSSL 3.5, which offers the hybrid X25519MLKEM768 key exchange (X25519 plus ML-KEM-768, FIPS 203) by default. Node 18 and 20 are end of life and bundle OpenSSL 3.0, which cannot negotiate it. |
-| Keys and signatures | A scan with three.ws `pq-scan` finds no key exchange, signature or wallet key code in this repository. | Nothing to migrate beyond the transport above. |
+| Keys and signatures | Payments: the buyer signs (secp256k1 EIP-3009 on EVM, Ed25519 on Solana); this package only forwards them to a facilitator and holds no wallet key. Receipts (opt-in): ML-DSA-65 (FIPS 204) or ML-DSA-65 + Ed25519 hybrid JWS, `@noble/post-quantum` 0.8.0, `src/receipts.js`. | Receipts are quantum-resistant. Payments are not and cannot be made so here: USDC and Solana verify classical signatures. |
 
 Dates that apply: NIST IR 8547 (final, October 2026) deprecates quantum-vulnerable signatures and key establishment (RSA, ECDSA, EdDSA, ECDH) after 2030 and disallows them after 2035, and disallows 112-bit symmetric ciphers in 2030. CNSA 2.0 requires quantum-resistant algorithms in new US National Security System acquisitions from 2027-01-01. AES-256 and SHA-256 or stronger keep their security margin against quantum search.
 

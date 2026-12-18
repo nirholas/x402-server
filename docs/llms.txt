@@ -1,6 +1,6 @@
 # @three-ws/x402-server
 
-> The merchant side of x402 — turn any HTTP endpoint into a paid one. Issue 402 challenges, price SKUs, verify and settle the X-PAYMENT header on Solana and Base, and take a platform fee. Advertise the two main assets — USDC and $THREE — in one challenge.
+> The merchant side of x402 v2 on the official SDK: issue 402 challenges, verify and settle USDC on Solana, Base and Arbitrum through a facilitator, refuse replays, and optionally sign post-quantum (ML-DSA-65) receipts.
 
 @three-ws/x402-server is a JavaScript library from three.ws. Install: `npm install @three-ws/x402-server`.
 

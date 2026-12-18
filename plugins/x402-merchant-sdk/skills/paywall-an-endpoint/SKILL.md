@@ -1,63 +1,45 @@
 ---
 name: paywall-an-endpoint
-description: Put an x402 paywall in front of an HTTP endpoint with the @three-ws/x402-server library: price it in USDC or $THREE on Solana, verify the buyer's X-PAYMENT header, settle after delivery, and optionally take a platform fee. Use when a Node service should charge per call.
+description: Put an x402 v2 paywall in front of an HTTP endpoint with the @three-ws/x402-server library: price it in USDC on Solana, Base or Arbitrum, verify the buyer's PAYMENT-SIGNATURE through a facilitator, settle before releasing the response, refuse replays, and optionally sign post-quantum receipts. Use when a Node service should charge per call.
 ---
 
 # Paywall an endpoint with @three-ws/x402-server
 
-This plugin is a skill only. There is no MCP server. The library is the seller half of x402 and never signs or pays. Install it in the user's Node project:
+This plugin is a skill only. The library is the seller half of x402 v2, built on the official `@x402/core` resource server. It never signs or pays and never needs a private key. Install it in the user's Node project (Node ^22.20.0 or >=24.5.0):
 
 ```
 npm install @three-ws/x402-server
 ```
 
-## The one-call path: `paid(options, handler)`
-
-`paid` wraps a handler so unpaid requests get a 402 challenge and paid ones run verify, then the handler, then settle. It works as Express or Connect middleware, as a plain Node `(req, res)` handler, or with `{ adapter: fetchAdapter }` as a fetch-style `(request) => Response` handler.
+## The one-call path: `server.paid(options, handler)`
 
 ```js
 import express from 'express';
-import { paid } from '@three-ws/x402-server';
+import { createX402Server } from '@three-ws/x402-server';
 
+const seller = createX402Server({ facilitator: process.env.X402_FACILITATOR_URL });
 const app = express();
-app.use(express.json());
-
-app.post('/v1/embed', paid(
+app.post('/v1/embed', express.json(), seller.paid(
   {
-    price: '2000',                       // atomic units, whole-number string (USDC has 6 decimals)
-    asset: 'usdc',                       // or 'three'
-    payTo: { solana: '<your Solana address>' },
-    feePayer: '<facilitator sponsor address>',
+    price: '2000',                          // atomic units (USDC has 6 decimals): $0.002
+    payTo: { base: process.env.PAY_TO_BASE }, // or { solana, arbitrum }
     description: 'Text embedding',
-    serviceName: 'My API',
-    onSettled: (receipt) => console.log(receipt.transaction),
   },
-  async (req, res, payment) => {
-    res.json({ result: await work(req.body), billedTo: payment.payer });
-  },
+  async (req, res, payment) => res.json({ vector: await embed(req.body.text), payer: payment.payer }),
 ));
 ```
 
-Options read from the source: `price`, `asset` (`usdc` default, or `three`), `payTo` (an object keyed by lane, here `solana`), `network`, `feePayer`, `facilitator`, `maxTimeoutSeconds`, `description`, `serviceName`, `tags`, `iconUrl`, `onSettled`, `streaming`, `adapter`, `feeBps` and `feeTo`.
+What `paid` does: 402 + `PAYMENT-REQUIRED` without payment; with `PAYMENT-SIGNATURE` it matches the buyer's `accepted` against this route's own terms, verifies with the facilitator, runs the handler with output buffered, settles, then releases the response with `PAYMENT-RESPONSE`. No content on any failure. A handler that throws or answers ≥ 400 is not charged. A replayed or concurrent duplicate payment gets `duplicate_payment`.
 
-- `price` must be a whole-number string in atomic units. Anything else throws `invalid_input`.
-- The Solana accept needs a sponsor `feePayer`. If the option is omitted the library reads the `X402_FEE_PAYER_SOLANA` environment variable.
-- Default order is deliver-then-settle: the response is buffered, the payment settles, then the 200 is sent with the `X-PAYMENT-RESPONSE` receipt. Set `streaming: true` for handlers that write their own body (downloads, SSE). Settlement then runs first.
-- Advertise both main assets on the Solana lane with `acceptThree: true` (and an optional `threeAmount` atomic string) through `buildChallenge`. `$THREE` has 6 decimals.
-- A platform fee is carved out of the price, never added on top. `feeBps` above 0 requires `feeTo`, and the rate is clamped to 1000 bps (10%).
-- `facilitator` overrides the settlement service for a route. The default is the library's `DEFAULT_FACILITATOR_URL`.
-
-## Lower-level primitives
-
-For custom frameworks use `createX402Server({ facilitator, fetch, apiKey, headers })` or the top-level functions:
-
-- `buildChallenge(opts)` returns the v2 envelope `{ x402Version, error, resource, accepts, extensions }` to base64 into the `PAYMENT-REQUIRED` header.
-- `verifyPayment({ paymentHeader, requirements })` returns `{ ok: true, payer, accept, raw }` or `{ ok: false, code, reason, body }`. Run the work only when `ok`.
-- `settlePayment({ verified })` returns `{ network, payer, transaction, raw }` for the `X-PAYMENT-RESPONSE` header. Run it after the work succeeds, never before.
-- `feeSplit(priceAtomics, bps, recipient)` returns the price, net, fee and recipient split.
+Rules:
+- Solana lanes need `feePayer` (or `X402_FEE_PAYER_SOLANA`): the facilitator's fee-payer address.
+- A platform fee (`feeBps`, `feeTo`) is a ledger record by default: payTo receives 100 % on chain. `feeMode: 'split'` makes it an on-chain split, Solana only, and only with a facilitator that advertises `maxSplits`.
+- `streaming: true` settles before the handler runs. Use only for bodies that cannot be buffered.
+- More than one server instance: pass a shared `replayStore` (Redis `SET NX PX`).
+- Signed receipts: `createX402Server({ receipts: { signer: createPqJwsSigner({ kid, ...generateReceiptKeys() }) } })` and give each route `publicOrigin` or `resourceUrl`. Receipts are ML-DSA-65; the payment itself is not post-quantum.
 
 ## Rules for the agent
 
-- Use real recipient and fee-payer addresses supplied by the user. Do not invent addresses and do not put a private key in code. This library never needs one.
-- Test locally with the loopback pattern in `examples/loopback-demo.mjs` (a local stub facilitator). Real deployments point `facilitator` at a live settlement service that moves real funds, so ask the user before pointing a route at one.
-- Pair it with `@three-ws/x402-fetch` on the buyer side when writing an end-to-end test.
+- Use real recipient addresses supplied by the user. Do not invent addresses.
+- Test offline with `examples/loopback-demo.mjs` in a clone (official facilitator over a simulated USDC ledger). A real facilitator moves real funds: ask the user before pointing a route at one.
+- Buyers: `@x402/fetch` or `@three-ws/x402-fetch`.
