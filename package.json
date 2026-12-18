@@ -1,7 +1,7 @@
 {
 	"name": "@three-ws/x402-server",
-	"version": "0.1.3",
-	"description": "The merchant side of x402 — turn any HTTP endpoint into a paid one. Issue 402 challenges, price SKUs, verify and settle the X-PAYMENT header on Solana and Base, and take a platform fee. Advertise the two main assets — USDC and $THREE — in one challenge.",
+	"version": "1.0.0",
+	"description": "The merchant side of x402 v2: turn any HTTP endpoint into a paid one. Built on the official @x402/core resource server with the @x402/evm and @x402/svm exact schemes: issue 402 challenges, verify and settle USDC on Solana, Base and Arbitrum through a facilitator, stop replays, and optionally sign post-quantum (ML-DSA-65) receipts.",
 	"type": "module",
 	"main": "./src/index.js",
 	"module": "./src/index.js",
@@ -32,12 +32,15 @@
 		"three",
 		"solana",
 		"base",
-		"eip-3009",
 		"merchant",
 		"middleware",
 		"agent-payments",
 		"three.ws",
-		"ai-agents"
+		"ai-agents",
+		"eip-3009",
+		"arbitrum",
+		"post-quantum",
+		"ml-dsa"
 	],
 	"author": "nirholas <support@three.ws>",
 	"license": "Apache-2.0",
@@ -52,8 +55,19 @@
 	"engines": {
 		"node": "^22.20.0 || >=24.5.0"
 	},
-	"dependencies": {},
+	"dependencies": {
+		"@noble/curves": "2.5.0",
+		"@noble/post-quantum": "0.8.0",
+		"@solana/kit": "^8.6.0",
+		"@x402/core": "2.34.0",
+		"@x402/evm": "2.34.0",
+		"@x402/extensions": "2.34.0",
+		"@x402/svm": "2.34.0"
+	},
 	"publishConfig": {
 		"access": "public"
+	},
+	"devDependencies": {
+		"viem": "^2.58.14"
 	}
 }

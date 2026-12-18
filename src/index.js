@@ -1,235 +1,390 @@
-// @three-ws/x402-server — the SELLER half of x402.
+// @three-ws/x402-server — the SELLER half of x402 v2.
 //
-// Framework-agnostic merchant middleware + primitives that issue a 402 Payment
-// Required challenge, verify the buyer's X-PAYMENT header against a facilitator,
-// run the work, settle on-chain, and emit the X-PAYMENT-RESPONSE receipt — the
-// exact verify → dispatch → settle order the three.ws rails enforce in
-// production. This is NOT the buyer side: it never signs or pays. Pair it with
-// the buyer-side @three-ws/x402-fetch in a test.
+// Framework-agnostic merchant middleware + primitives built on the official
+// x402 SDK (@x402/core x402ResourceServer, @x402/evm and @x402/svm `exact`
+// schemes, @x402/extensions offer-receipt). The SDK does the protocol work:
+// matching the buyer's `accepted` against requirements this server built,
+// calling the facilitator's /verify and /settle, and the settlement_pending
+// retry. This package adds what the SDK leaves to each seller:
 //
-// Every wire shape here is grounded in the real platform source:
-//   - challenge envelope + accept entries → api/_lib/x402-spec.js (build402Body /
-//     paymentRequirements)
-//   - facilitator /verify + /settle bodies → api/_lib/x402-spec.js
-//     (callFacilitator: { x402Version, paymentPayload, paymentRequirements })
-//   - fee split (clamp 10%, carved out of price, never marks up the buyer) →
-//     api/_lib/marketplace-platform-fee.js
+//   - one `paid(options, handler)` wrapper for Node (Express/Connect/Vercel/
+//     http) and fetch-style (Workers/Deno/Bun/Hono) handlers;
+//   - verify → run the work (buffered) → settle → release, with NO content on
+//     any failure path, and no settlement when the handler errors or answers ≥ 400;
+//   - one payment, one response: a replay reservation keyed by the payment so
+//     concurrent duplicates cannot each get the paid response;
+//   - a seller-side `validBefore` window check (§3.5 of the checklist);
+//   - USDC on Solana, Base and Arbitrum (+ testnets) with the correct per-chain
+//     EIP-712 domain, $THREE on Solana, and a platform fee that is either an
+//     atomic on-chain split (Solana, split-capable facilitator) or a ledger
+//     entry (everything else) — never presented as something it is not;
+//   - optional post-quantum signed receipts (offer-receipt, JWS ML-DSA-65).
 //
-// See README.md for the full reference.
+// Wire format is x402 v2 only: PAYMENT-REQUIRED / PAYMENT-SIGNATURE /
+// PAYMENT-RESPONSE, CAIP-2 networks. A v1 `X-PAYMENT` request is refused with
+// `invalid_x402_version`. See README.md and docs/x402-correctness.md in
+// nirholas/agenti for the checklist this file is tested against.
 
-import { createHttp, ThreeWsError } from './http.js';
+import { x402ResourceServer, HTTPFacilitatorClient } from '@x402/core/server';
+import {
+	encodePaymentRequiredHeader,
+	encodePaymentResponseHeader,
+} from '@x402/core/http';
+import { ExactEvmScheme } from '@x402/evm/exact/server';
+import { ExactSvmScheme } from '@x402/svm/exact/server';
+import {
+	OFFER_RECEIPT,
+	createOfferReceiptExtension,
+	createJWSOfferReceiptIssuer,
+} from '@x402/extensions/offer-receipt';
 
-export { ThreeWsError, PaymentRequiredError, DEFAULT_BASE_URL } from './http.js';
+import { ThreeWsError } from './http.js';
+import { createMemoryReplayStore, replayKey } from './replay.js';
 
-// v2 wire format (api/_lib/x402-spec.js X402_VERSION).
+export { ThreeWsError, PaymentRequiredError } from './http.js';
+export { createMemoryReplayStore, replayKey } from './replay.js';
+export {
+	ALG_ML_DSA_65,
+	ALG_HYBRID,
+	generateReceiptKeys,
+	createPqJwsSigner,
+	verifyPqJws,
+	didDocument,
+} from './receipts.js';
+
 export const X402_VERSION = 2;
 
-// CAIP-2 network IDs, mirrored from x402-spec.js. Solana mainnet uses the
-// truncated genesis-block hash; EVM uses eip155:<chainId>.
+// CAIP-2 network ids.
 export const NETWORK_SOLANA_MAINNET = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
+export const NETWORK_SOLANA_DEVNET = 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1';
 export const NETWORK_BASE_MAINNET = 'eip155:8453';
 export const NETWORK_BASE_SEPOLIA = 'eip155:84532';
+export const NETWORK_ARBITRUM_MAINNET = 'eip155:42161';
 
-// The facilitator that settles Solana + Base by default. PayAI's public
-// facilitator is the platform default in api/_lib/env.js
-// (X402_FACILITATOR_URL_SOLANA / _BASE both fall back to it). Override per-route
-// with the `facilitator` option.
+// PayAI's public facilitator (Solana + Base). Override with `facilitator`.
 export const DEFAULT_FACILITATOR_URL = 'https://facilitator.payai.network';
 
-// Hard ceiling on the platform fee — a guard so a fat-fingered config can never
-// charge an absurd fee (api/_lib/marketplace-platform-fee.js MAX_FEE_BPS).
+// Ceiling on the platform fee so a fat-fingered config can't take an absurd cut.
 export const MAX_FEE_BPS = 1000; // 10%
 
-// Canonical USDC addresses per lane (api/_lib/env.js defaults). `asset: 'usdc'`
-// resolves to these; pin explicit addresses with `asset: { solana, base }`.
-const CANONICAL_USDC = {
-	solana: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-	base: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
-	// Circle's Base Sepolia testnet USDC — a distinct mint from Base mainnet.
-	// Advertising the mainnet address on a testnet accept makes the facilitator
-	// verify against a token the buyer never signed for.
-	'base-sepolia': '0x036CbD53842c5426634e7929541eC2318f3dCF7e',
-};
+// Largest PAYMENT-SIGNATURE header accepted, in bytes (attack A2).
+export const MAX_PAYMENT_HEADER_BYTES = 16 * 1024;
 
-// $THREE — the three.ws platform token, the second main x402 settlement asset
-// alongside USDC. Solana-only (it's an SPL mint). `asset: 'three'` resolves to
-// it; `acceptThree: true` advertises it next to USDC on the Solana lane, exactly
-// as api/_lib/x402-spec.js does server-side. 6 decimals.
-const CANONICAL_THREE = {
-	solana: 'FeMbDoX7R1Psc4GEcvJdsbNbZA3bfztcyDCatJVJpump',
-};
-const THREE_DECIMALS = 6;
+// Slack added to maxTimeoutSeconds when bounding an EIP-3009 validBefore.
+const VALID_BEFORE_SLACK_SECONDS = 30;
+// Solana blockhashes live ~60-90 s; the SVM spec asks for a 120 s dedupe window.
+const MIN_REPLAY_TTL_SECONDS = 120;
 
-// Maps the ergonomic lane name → CAIP-2 network id. Solana leads when both are
-// present, matching paymentRequirements()'s Solana-first ordering.
-const LANE_NETWORK = {
-	solana: NETWORK_SOLANA_MAINNET,
-	base: NETWORK_BASE_MAINNET,
-	'base-sepolia': NETWORK_BASE_SEPOLIA,
+// Per-lane facts. `usdc` carries the EIP-712 domain the token contract really
+// uses: Base/Arbitrum/Ethereum mainnet USDC is "USD Coin"/"2", Base Sepolia is
+// "USDC"/"2" (both read from chain 2026-12-18). A wrong name produces a
+// signature the token contract rejects, so it is never guessed.
+const LANES = {
+	solana: { network: NETWORK_SOLANA_MAINNET, kind: 'svm', usdc: { address: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v' } },
+	'solana-devnet': { network: NETWORK_SOLANA_DEVNET, kind: 'svm', usdc: { address: '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU' } },
+	base: { network: NETWORK_BASE_MAINNET, kind: 'evm', usdc: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', name: 'USD Coin', version: '2' } },
+	'base-sepolia': { network: NETWORK_BASE_SEPOLIA, kind: 'evm', usdc: { address: '0x036CbD53842c5426634e7929541eC2318f3dCF7e', name: 'USDC', version: '2' } },
+	arbitrum: { network: NETWORK_ARBITRUM_MAINNET, kind: 'evm', usdc: { address: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', name: 'USD Coin', version: '2' } },
 };
+const LANE_ORDER = ['solana', 'solana-devnet', 'base', 'arbitrum', 'base-sepolia'];
+const LANE_BY_NETWORK = Object.fromEntries(Object.entries(LANES).map(([k, v]) => [v.network, k]));
 
-const LANES = ['solana', 'base', 'base-sepolia'];
+// $THREE, the three.ws platform token. Solana-only SPL mint, 6 decimals.
+const THREE_MINT = 'FeMbDoX7R1Psc4GEcvJdsbNbZA3bfztcyDCatJVJpump';
+
+// ── server factory ─────────────────────────────────────────────────────────
 
 /**
- * Create an x402-server client bound to a facilitator URL, fetch, and optional
- * auth headers. Most callers can use the zero-config defaults
- * (`buildChallenge`/`verifyPayment`/`settlePayment`/`paid`); use this to reuse a
- * facilitator override or a custom fetch across many routes.
+ * Create a seller bound to one facilitator, one replay store and (optionally)
+ * one receipt signer.
  *
  * @param {object} [options]
- * @param {string} [options.facilitator]  facilitator base URL for /verify + /settle.
- * @param {string} [options.baseUrl]  alias for `facilitator` (resolved the same way).
- * @param {typeof fetch} [options.fetch]  fetch implementation (default global fetch).
- * @param {string} [options.apiKey]  bearer token attached to facilitator calls.
- * @param {Record<string,string>} [options.headers]  default headers on every call.
+ * @param {string} [options.facilitator]  facilitator base URL (default PayAI).
+ * @param {import('@x402/core/server').FacilitatorClient} [options.facilitatorClient]  a ready client (tests, a local facilitator).
+ * @param {string} [options.apiKey]  bearer token sent to the facilitator.
+ * @param {number} [options.facilitatorTimeoutMs]  per-request facilitator timeout (default 30 s).
+ * @param {import('./replay.js').ReplayStore} [options.replayStore]  shared store for multi-instance deployments.
+ * @param {object} [options.receipts]  opt-in signed receipts (offer-receipt extension).
+ * @param {object} options.receipts.signer  a JWS signer, e.g. createPqJwsSigner(...).
+ * @param {boolean} [options.receipts.includeTxHash=false]  put the transaction hash in the receipt (less private, more verifiable).
+ * @param {boolean} [options.receipts.signOffers=false]  also sign each accepts[] entry in the 402 (large headers with ML-DSA).
+ * @param {number} [options.receipts.offerValiditySeconds]
+ * @param {() => number} [options.now]  clock in ms (tests).
  */
 export function createX402Server(options = {}) {
-	const facilitatorUrl = options.facilitator || options.baseUrl || DEFAULT_FACILITATOR_URL;
-	const request = createHttp({ ...options, baseUrl: facilitatorUrl });
+	const facilitatorClient = options.facilitatorClient ?? new HTTPFacilitatorClient({
+		url: (options.facilitator || options.baseUrl || DEFAULT_FACILITATOR_URL).replace(/\/+$/, ''),
+		timeoutMs: options.facilitatorTimeoutMs ?? 30_000,
+		...(options.apiKey
+			? { createAuthHeaders: async () => {
+				const h = { Authorization: `Bearer ${options.apiKey}` };
+				return { verify: h, settle: h, supported: h };
+			} }
+			: {}),
+	});
+	const now = options.now ?? (() => Date.now());
 
-	/**
-	 * Build the v2 402 envelope: `{ x402Version, error, resource, accepts,
-	 * extensions }` — the same object you base64 into the PAYMENT-REQUIRED header.
-	 * Mirrors api/_lib/x402-spec.js build402Body + paymentRequirements.
-	 */
+	const resourceServer = new x402ResourceServer(facilitatorClient);
+	for (const lane of Object.values(LANES)) {
+		resourceServer.register(lane.network, lane.kind === 'evm' ? new ExactEvmScheme() : new ExactSvmScheme());
+	}
+
+	const receipts = options.receipts ? normalizeReceipts(options.receipts) : null;
+	if (receipts) {
+		resourceServer.registerExtension(
+			createOfferReceiptExtension(createJWSOfferReceiptIssuer(receipts.signer.kid, receipts.signer)),
+		);
+	}
+	const replayStore = options.replayStore ?? createMemoryReplayStore({ now });
+
+	// Lazily cached /supported, used for the Solana fee payer and split capability.
+	let supportedPromise = null;
+	function getSupported() {
+		supportedPromise ||= facilitatorClient.getSupported().catch((err) => {
+			supportedPromise = null;
+			throw err;
+		});
+		return supportedPromise;
+	}
+	async function supportedKind(network) {
+		const s = await getSupported();
+		return s?.kinds?.find((k) => k.x402Version === X402_VERSION && k.scheme === 'exact' && k.network === network) ?? null;
+	}
+
+	function declaredExtensions(includeOffers) {
+		if (!receipts) return {};
+		return {
+			[OFFER_RECEIPT]: {
+				includeTxHash: receipts.includeTxHash,
+				...(includeOffers && receipts.offerValiditySeconds ? { offerValiditySeconds: receipts.offerValiditySeconds } : {}),
+			},
+		};
+	}
+
+	/** Build the v2 PaymentRequired object (sync, no offers). */
 	function buildChallenge(opts = {}) {
 		return buildChallengeEnvelope(opts);
 	}
 
 	/**
-	 * Decode the base64 X-PAYMENT header and verify it against `requirements` (the
-	 * accepts[] you advertised) via the facilitator's /verify. Returns
-	 * `{ ok: true, payer, accept, raw }` on success, or `{ ok: false, code,
-	 * reason, body }` (a fresh 402 body) on a rejected/under-paid payment.
-	 * **Run the work only when `ok`.** Mirrors x402-spec.js verifyPayment.
+	 * Build the v2 PaymentRequired through the SDK, which attaches signed offers
+	 * when receipts.signOffers is on.
+	 */
+	async function buildChallengeAsync(opts = {}) {
+		const env = buildChallengeEnvelope(opts);
+		if (!receipts?.signOffers) return env;
+		const pr = await resourceServer.createPaymentRequiredResponse(
+			env.accepts, env.resource, env.error, { ...env.extensions, ...declaredExtensions(true) },
+			transportFor(env.resource.url),
+		);
+		return pr;
+	}
+
+	/**
+	 * Decode, version-check, match and verify a PAYMENT-SIGNATURE header against
+	 * requirements THIS server built. Stateless: it does not reserve the payment
+	 * against replay (paid() does). Returns `{ ok: true, payer, accept,
+	 * paymentPayload, requirement, raw }` or `{ ok: false, status, code, reason }`.
 	 */
 	async function verifyPayment(args = {}, expected) {
-		// Two call shapes: verifyPayment({ paymentHeader, requirements }) and the
-		// README's positional verifyPayment(xPaymentHeader, expected).
 		let header;
 		let requirements;
-		let signal;
 		if (typeof args === 'string') {
 			header = args;
 			requirements = expectedToRequirements(expected);
 		} else {
-			header = args.paymentHeader ?? args.xPaymentHeader;
+			header = args.paymentHeader ?? args.paymentSignature;
 			requirements = expectedToRequirements(args.requirements ?? expected);
-			signal = args.signal;
 		}
-		return runVerify({ request, paymentHeader: header, requirements, signal });
+		if (!requirements.length) {
+			throw new ThreeWsError('verifyPayment() needs the `requirements` (your accepts[]) to match against.', { code: 'invalid_input' });
+		}
+		const decoded = decodePaymentSignature(header);
+		if (!decoded.ok) return decoded;
+		const paymentPayload = decoded.paymentPayload;
+
+		const requirement = resourceServer.findMatchingRequirements(requirements, paymentPayload);
+		if (!requirement) {
+			return fail(402, 'invalid_payment_requirements', 'the payment does not match any requirement this resource offers (scheme, network, asset, payTo, amount and timeout must all be equal)');
+		}
+		const windowErr = checkAuthorizationWindow(paymentPayload, requirement, Math.floor(now() / 1000));
+		if (windowErr) return windowErr;
+
+		let result;
+		try {
+			result = await resourceServer.verifyPayment(paymentPayload, requirement);
+		} catch (err) {
+			// Facilitator down/timeout/5xx: no funds moved; fail closed with 503.
+			return fail(503, 'facilitator_unavailable', `facilitator /verify failed: ${err?.message || err}`);
+		}
+		if (!result || result.isValid !== true) {
+			return fail(402, result?.invalidReason || 'invalid_payment', result?.invalidMessage || result?.invalidReason || 'payment rejected by facilitator');
+		}
+		return {
+			ok: true,
+			payer: result.payer || payerOf(paymentPayload) || null,
+			network: requirement.network,
+			amount: requirement.amount,
+			accept: requirement,
+			paymentPayload,
+			requirement,
+			raw: result,
+		};
 	}
 
 	/**
-	 * Settle a verified payment on-chain via the facilitator's /settle and return
-	 * the receipt `{ network, payer, transaction, raw }` — the object you base64
-	 * into the X-PAYMENT-RESPONSE header. Run this AFTER the work succeeds, never
-	 * before. Mirrors x402-spec.js settlePayment.
+	 * Settle a verified payment through the facilitator. Returns the
+	 * SettleResponse (what goes base64 into PAYMENT-RESPONSE), including a signed
+	 * receipt under extensions["offer-receipt"] when receipts are on. Throws a
+	 * ThreeWsError on failure:
+	 *   - code `settle_failed`       the facilitator says it did not settle (no money moved)
+	 *   - code `settlement_pending`  broadcast, not confirmed; `body.transaction` has the hash
+	 *   - code `settle_uncertain`    the facilitator errored after being called; check chain
+	 * `err.body` is the SettleResponse to send back so the buyer does not re-sign.
 	 */
 	async function settlePayment(args = {}) {
 		const verified = args.verified || args;
-		return runSettle({ request, verified, signal: args?.signal });
+		const paymentPayload = verified?.paymentPayload;
+		const requirement = verified?.requirement || verified?.accept;
+		if (!paymentPayload || !requirement) {
+			throw new ThreeWsError('settlePayment() requires the object returned by verifyPayment().', { code: 'invalid_input' });
+		}
+		const resourceUrl = args.resourceUrl ?? paymentPayload?.resource?.url ?? null;
+		let result;
+		try {
+			result = await resourceServer.settlePayment(
+				paymentPayload, requirement, declaredExtensions(false), transportFor(resourceUrl),
+			);
+		} catch (err) {
+			const reason = err?.errorReason || err?.response?.errorReason;
+			const tx = err?.transaction || err?.response?.transaction || '';
+			if (reason === 'settlement_pending' && tx) {
+				throw new ThreeWsError(`settlement pending: ${tx}`, {
+					code: 'settlement_pending', status: 402,
+					body: { success: false, errorReason: 'settlement_pending', transaction: tx, network: requirement.network },
+				});
+			}
+			// A facilitator that answered 4xx with a reason refused to settle: no
+			// money moved. A 5xx (even with a reason) may have broadcast: uncertain.
+			const status = err?.statusCode ?? 0;
+			if (reason && status > 0 && status < 500) {
+				throw new ThreeWsError(`settle failed: ${reason}`, {
+					code: 'settle_failed', status: 402,
+					body: { success: false, errorReason: reason, transaction: tx, network: requirement.network },
+				});
+			}
+			throw new ThreeWsError(`facilitator /settle failed: ${err?.message || err}`, {
+				code: 'settle_uncertain', status: 503,
+				body: { success: false, errorReason: 'settle_uncertain', transaction: tx, network: requirement.network },
+			});
+		}
+		if (!result || result.success !== true) {
+			const pending = result?.errorReason === 'settlement_pending' && result?.transaction;
+			throw new ThreeWsError(`${pending ? 'settlement pending' : 'settle failed'}: ${result?.errorReason || 'unknown reason'}`, {
+				code: pending ? 'settlement_pending' : 'settle_failed', status: 402,
+				body: { network: requirement.network, transaction: '', ...result, success: false },
+			});
+		}
+		// Defense in depth: the facilitator must report the network we asked for
+		// and a transaction. A "success" without one is not a settlement.
+		if (result.network && result.network !== requirement.network) {
+			throw new ThreeWsError(`facilitator /settle network mismatch: requested ${requirement.network}, got ${result.network}`, {
+				code: 'settle_uncertain', status: 503, body: { ...result, success: false, errorReason: 'facilitator_bad_response' },
+			});
+		}
+		if (!result.transaction) {
+			throw new ThreeWsError('facilitator /settle reported success without a transaction', {
+				code: 'settle_uncertain', status: 503, body: { ...result, success: false, errorReason: 'facilitator_bad_response' },
+			});
+		}
+		return result;
 	}
 
-	/**
-	 * Wrap a request handler so it requires payment. Returns a `(req, res, next?)`
-	 * function usable as Express/Connect middleware, a Vercel/Node http handler,
-	 * or — via the `adapter` option — a fetch-style `(request) => Response`
-	 * handler. Unpaid requests get a 402 challenge; paid ones verify → run the
-	 * handler → settle.
-	 */
+	/** Wrap a handler so it requires payment. See README "paid()". */
 	function paid(opts, handler) {
-		return buildPaidHandler({ buildChallenge, verifyPayment, settlePayment }, opts, handler);
+		return buildPaidHandler({
+			buildChallengeAsync, verifyPayment, settlePayment, replayStore, supportedKind, now, receipts,
+		}, opts, handler);
 	}
 
-	return { buildChallenge, verifyPayment, settlePayment, paid };
+	return { buildChallenge, buildChallengeAsync, verifyPayment, settlePayment, paid, resourceServer, replayStore };
 }
 
-// A lazily-created shared client backs the zero-config default functions, so
-// `import { paid }` works with no setup (mirrors forge's defaultClient()).
+function normalizeReceipts(r) {
+	const signer = r.signer;
+	if (!signer || signer.format !== 'jws' || typeof signer.sign !== 'function' || !signer.kid || !signer.algorithm) {
+		throw new ThreeWsError('receipts.signer must be a JWS signer { kid, format: "jws", algorithm, sign } (see createPqJwsSigner).', { code: 'invalid_input' });
+	}
+	return {
+		signer,
+		includeTxHash: r.includeTxHash === true,
+		signOffers: r.signOffers === true,
+		offerValiditySeconds: Number.isInteger(r.offerValiditySeconds) && r.offerValiditySeconds > 0 ? r.offerValiditySeconds : undefined,
+	};
+}
+
+// The offer-receipt extension reads the resource URL from the transport
+// context the way the SDK's HTTP adapters expose it.
+function transportFor(url) {
+	return { request: { adapter: { getUrl: () => url } } };
+}
+
+// A lazily-created shared server backs the zero-config functions.
 let shared = null;
-function defaultClient() {
+function defaultServer() {
 	return (shared ||= createX402Server());
 }
+/** Build the v2 402 challenge (sync). */
+export function buildChallenge(opts) { return defaultServer().buildChallenge(opts); }
+/** Verify a PAYMENT-SIGNATURE header against the offered requirements. */
+export function verifyPayment(args, expected) { return defaultServer().verifyPayment(args, expected); }
+/** Settle a verified payment and return the SettleResponse. */
+export function settlePayment(args) { return defaultServer().settlePayment(args); }
+/** Wrap a handler so it demands payment. */
+export function paid(opts, handler) { return defaultServer().paid(opts, handler); }
 
-/** Build the v2 402 challenge envelope. */
-export function buildChallenge(opts) {
-	return defaultClient().buildChallenge(opts);
-}
-/** Verify an X-PAYMENT header against the offered requirements. */
-export function verifyPayment(args, expected) {
-	return defaultClient().verifyPayment(args, expected);
-}
-/** Settle a verified payment and return its receipt. */
-export function settlePayment(args) {
-	return defaultClient().settlePayment(args);
-}
-/** Wrap a handler so it demands payment (Express / Vercel / fetch-style). */
-export function paid(opts, handler) {
-	return defaultClient().paid(opts, handler);
+// ── challenge construction ─────────────────────────────────────────────────
+
+function resolveLane(name) {
+	if (LANES[name]) return name;
+	if (LANE_BY_NETWORK[name]) return LANE_BY_NETWORK[name];
+	throw new ThreeWsError(`Unknown network "${name}". Expected one of: ${LANE_ORDER.join(', ')} (or their CAIP-2 ids).`, { code: 'invalid_input' });
 }
 
-// ── Challenge construction ───────────────────────────────────────────────
+function payToFor(payTo, lane) {
+	if (payTo[lane]) return payTo[lane];
+	const network = LANES[lane].network;
+	return payTo[network] ?? null;
+}
 
-// Build one v2 accept entry per advertised lane, in the platform's Solana-first
-// order. Each entry carries scheme/network/amount/asset/payTo/maxTimeoutSeconds
-// + the per-lane `extra` block (Solana needs a feePayer; Base pins the EIP-712
-// domain name "USD Coin"). Grounded in paymentRequirements().
-function buildAccepts({ price, asset, payTo, network, feePayer, maxTimeoutSeconds, resourceUrl, acceptThree, threeAmount }) {
-	if (price === undefined || price === null || String(price) === '') {
-		throw new ThreeWsError('buildChallenge() needs a `price` in atomic units.', { code: 'invalid_input' });
-	}
-	const amount = String(price);
-	if (!/^\d+$/.test(amount)) {
-		throw new ThreeWsError(`price must be a whole atomic amount string, got "${amount}".`, { code: 'invalid_input' });
-	}
+function buildAccepts({ price, asset = 'usdc', payTo, network, feePayer, maxTimeoutSeconds, acceptThree, threeAmount, fee }) {
+	const amount = atomicString(price, 'price');
 	if (!payTo || typeof payTo !== 'object') {
-		throw new ThreeWsError('buildChallenge() needs `payTo` with at least one lane (solana / base).', { code: 'invalid_input' });
+		throw new ThreeWsError('buildChallenge() needs `payTo` with at least one lane, e.g. { base: "0x…" }.', { code: 'invalid_input' });
 	}
-
-	// Which lanes to advertise: explicit `network`, else every lane present in
-	// payTo (Solana leads).
-	const requested = network ? (Array.isArray(network) ? network : [network]) : LANES.filter((l) => payTo[l]);
+	const requested = network
+		? (Array.isArray(network) ? network : [network]).map(resolveLane)
+		: LANE_ORDER.filter((l) => payToFor(payTo, l));
 	const lanes = [...new Set(requested)];
-
-	// Validate the optional flat $THREE amount once, up front. Omit → reuse the
-	// USDC `price`.
-	let threeAmt = null;
-	if (acceptThree) {
-		threeAmt = threeAmount === undefined || threeAmount === null || String(threeAmount) === '' ? amount : String(threeAmount);
-		if (!/^\d+$/.test(threeAmt)) {
-			throw new ThreeWsError(`threeAmount must be a whole atomic amount string, got "${threeAmt}".`, { code: 'invalid_input' });
-		}
-	}
+	const timeout = Number.isInteger(maxTimeoutSeconds) && maxTimeoutSeconds > 0 ? maxTimeoutSeconds : 60;
+	const threeAmt = acceptThree ? atomicString(threeAmount ?? amount, 'threeAmount') : null;
 
 	const out = [];
 	for (const lane of lanes) {
-		if (!LANES.includes(lane)) {
-			throw new ThreeWsError(`Unknown network lane "${lane}". Expected one of: ${LANES.join(', ')}.`, { code: 'invalid_input' });
-		}
-		const to = payTo[lane];
-		if (!to) {
-			throw new ThreeWsError(`network includes "${lane}" but payTo.${lane} is not set.`, { code: 'invalid_input' });
-		}
-		out.push(buildAccept({ lane, amount, asset, payTo: to, feePayer, maxTimeoutSeconds, resourceUrl }));
-		// $THREE rides immediately after the USDC Solana accept — the platform's
-		// two main assets, Solana-first — so a wallet's token chooser surfaces both
-		// while a first-accept client still settles USDC. Mirrors paymentRequirements().
-		if (lane === 'solana' && acceptThree) {
-			out.push(buildAccept({ lane: 'solana', amount: threeAmt, asset: 'three', payTo: to, feePayer, maxTimeoutSeconds, resourceUrl }));
+		const to = payToFor(payTo, lane);
+		if (!to) throw new ThreeWsError(`network includes "${lane}" but payTo.${lane} is not set.`, { code: 'invalid_input' });
+		out.push(buildAccept({ lane, amount, asset, payTo: to, feePayer, timeout, fee }));
+		if (LANES[lane].kind === 'svm' && acceptThree && lane === 'solana') {
+			out.push(buildAccept({ lane, amount: threeAmt, asset: 'three', payTo: to, feePayer, timeout, fee }));
 		}
 	}
-	if (!out.length) {
-		throw new ThreeWsError('No payable lanes — set payTo for solana and/or base.', { code: 'invalid_input' });
-	}
+	if (!out.length) throw new ThreeWsError('No payable lanes: set payTo for solana, base and/or arbitrum.', { code: 'invalid_input' });
 	return out;
 }
 
 /**
- * Resolve the Solana sponsor account: explicit `feePayer` option, else the
- * X402_FEE_PAYER_SOLANA env var. Deployments keep the sponsor in the
- * environment (the platform rails do), so a route that omits the option still
- * advertises a payable Solana accept instead of throwing missing_fee_payer.
+ * Resolve the Solana sponsor account: explicit `feePayer`, else the
+ * X402_FEE_PAYER_SOLANA env var. It must be the facilitator's fee payer.
  */
 export function resolveFeePayer(feePayer) {
 	if (typeof feePayer === 'string' && feePayer.trim()) return feePayer.trim();
@@ -237,147 +392,109 @@ export function resolveFeePayer(feePayer) {
 	return typeof env === 'string' && env.trim() ? env.trim() : null;
 }
 
-function buildAccept({ lane, amount, asset, payTo, feePayer: explicitFeePayer, maxTimeoutSeconds, resourceUrl }) {
-	const feePayer = resolveFeePayer(explicitFeePayer);
-	const network = LANE_NETWORK[lane];
-	const assetAddress = resolveAsset(asset, lane);
-	const accept = {
-		scheme: 'exact',
-		network,
-		amount,
-		asset: assetAddress,
-		payTo,
-		maxTimeoutSeconds: Number.isInteger(maxTimeoutSeconds) && maxTimeoutSeconds > 0 ? maxTimeoutSeconds : 60,
-		...(resourceUrl ? { resource: resourceUrl } : {}),
-	};
-	if (lane === 'solana') {
-		// PayAI's Solana facilitator rejects with `missing_fee_payer` unless the
-		// accept advertises the sponsor account that co-signs the SPL transfer.
-		if (!feePayer) {
-			throw new ThreeWsError('Solana accepts need a `feePayer` (the facilitator sponsor account) — set X402_FEE_PAYER_SOLANA.', { code: 'missing_fee_payer' });
+function buildAccept({ lane, amount, asset, payTo, feePayer, timeout, fee }) {
+	const info = LANES[lane];
+	const accept = { scheme: 'exact', network: info.network, amount, asset: null, payTo, maxTimeoutSeconds: timeout };
+	if (info.kind === 'svm') {
+		const fp = resolveFeePayer(feePayer);
+		if (!fp) {
+			throw new ThreeWsError('Solana accepts need the facilitator fee payer: pass `feePayer` or set X402_FEE_PAYER_SOLANA.', { code: 'missing_fee_payer' });
 		}
-		// `extra` names the settlement token — $THREE when this is a THREE accept,
-		// USDC otherwise — so a wallet labels the choice correctly.
-		const isThree = asset === 'three' || assetAddress === CANONICAL_THREE.solana;
-		accept.extra = isThree
-			? { name: 'THREE', decimals: THREE_DECIMALS, feePayer }
-			: { name: 'USDC', decimals: 6, feePayer };
+		accept.asset = resolveSvmAsset(asset, lane);
+		accept.extra = { feePayer: fp };
+		if (fee && fee.mode === 'split') {
+			// SVM `exact` split terms (@x402/svm ≥ 2.30): the buyer's one transaction
+			// carries a TransferChecked per leg; payTo receives amount − fee.
+			const split = feeSplit(amount, fee.bps, fee.to);
+			if (split) accept.extra.splits = [{ payTo: fee.to, amount: split.fee }];
+		}
 	} else {
-		// `name` MUST match the on-chain EIP-712 domain. Base USDC's domain name
-		// is "USD Coin" (not "USDC") — using "USDC" recomputes the wrong domain
-		// hash and the facilitator rejects the signature.
-		accept.extra = { name: 'USD Coin', version: '2', decimals: 6 };
+		if (asset === 'three') throw new ThreeWsError(`$THREE is Solana-only; lane "${lane}" can't advertise it.`, { code: 'invalid_input' });
+		const a = resolveEvmAsset(asset, lane);
+		accept.asset = a.address;
+		accept.extra = { name: a.name, version: a.version };
 	}
 	return accept;
 }
 
-function resolveAsset(asset, lane) {
+function resolveSvmAsset(asset, lane) {
 	if (asset === 'three') {
-		// $THREE is an SPL mint — Solana only. Advertising it on an EVM lane is a
-		// misconfiguration, not a silent USDC fallback.
-		if (lane !== 'solana') {
-			throw new ThreeWsError(`$THREE settlement is Solana-only — lane "${lane}" can't advertise THREE.`, { code: 'invalid_input' });
-		}
-		return CANONICAL_THREE.solana;
+		if (lane !== 'solana') throw new ThreeWsError('$THREE exists on Solana mainnet only.', { code: 'invalid_input' });
+		return THREE_MINT;
 	}
-	if (!asset || asset === 'usdc') return CANONICAL_USDC[lane];
-	if (typeof asset === 'string') return asset;
+	if (!asset || asset === 'usdc') return LANES[lane].usdc.address;
 	if (typeof asset === 'object') {
-		// A pin can target the exact lane, or `base` can stand in for `base-sepolia`.
-		const pinned = asset[lane] ?? (lane === 'base-sepolia' ? asset.base : undefined);
-		return pinned || CANONICAL_USDC[lane];
+		const pinned = asset[lane] ?? asset[LANES[lane].network];
+		if (!pinned) return LANES[lane].usdc.address;
+		return typeof pinned === 'string' ? pinned : pinned.address;
 	}
-	return CANONICAL_USDC[lane];
+	if (typeof asset === 'string') return asset;
+	return LANES[lane].usdc.address;
 }
 
-// Assemble the full v2 envelope. Accepts either a pre-built `accepts[]` (raw
-// path from the README) or the ergonomic { price, asset, payTo, ... } shape.
+function resolveEvmAsset(asset, lane) {
+	if (!asset || asset === 'usdc') return LANES[lane].usdc;
+	const pinned = typeof asset === 'object' ? (asset[lane] ?? asset[LANES[lane].network]) : asset;
+	if (!pinned) return LANES[lane].usdc;
+	// A custom EVM token must name its EIP-712 domain: a guessed name yields
+	// signatures the token rejects.
+	if (typeof pinned !== 'object' || !pinned.address || !pinned.name || !pinned.version) {
+		throw new ThreeWsError(`A custom EVM asset on "${lane}" must be { address, name, version } (its EIP-712 domain).`, { code: 'invalid_input' });
+	}
+	return pinned;
+}
+
+function atomicString(v, label) {
+	if (v === undefined || v === null || String(v) === '') {
+		throw new ThreeWsError(`buildChallenge() needs a \`${label}\` in atomic units.`, { code: 'invalid_input' });
+	}
+	const s = String(v);
+	if (!/^[1-9]\d*$/.test(s)) {
+		throw new ThreeWsError(`${label} must be a positive whole atomic amount string, got "${s}".`, { code: 'invalid_input' });
+	}
+	return s;
+}
+
 function buildChallengeEnvelope({
-	price,
-	asset,
-	payTo,
-	network,
-	feeBps,
-	feeTo,
-	feePayer,
-	acceptThree,
-	threeAmount,
-	accepts,
-	maxTimeoutSeconds,
-	resourceUrl,
-	description,
-	mimeType = 'application/json',
-	serviceName,
-	tags,
-	iconUrl,
-	error = 'X-PAYMENT header is required',
-	extensions: extraExtensions,
+	price, asset, payTo, network, feePayer, acceptThree, threeAmount, accepts, maxTimeoutSeconds,
+	resourceUrl, description, mimeType = 'application/json', error = 'Payment required', extensions, fee,
 } = {}) {
 	const list = Array.isArray(accepts) && accepts.length
 		? accepts
-		: buildAccepts({ price, asset, payTo, network, feePayer, maxTimeoutSeconds, resourceUrl, acceptThree, threeAmount });
-
-	const resource = { url: resourceUrl ?? null, mimeType };
+		: buildAccepts({ price, asset, payTo, network, feePayer, maxTimeoutSeconds, acceptThree, threeAmount, fee });
+	const resource = { url: resourceUrl ?? '', mimeType };
 	if (typeof description === 'string' && description.length) resource.description = description;
-	if (typeof serviceName === 'string' && serviceName.length) resource.serviceName = serviceName.slice(0, 32);
-	if (Array.isArray(tags) && tags.length) resource.tags = tags.slice(0, 5);
-	if (typeof iconUrl === 'string' && iconUrl.length) resource.iconUrl = iconUrl;
-
-	const extensions = { ...(extraExtensions || {}) };
-
-	const envelope = {
+	return {
 		x402Version: X402_VERSION,
 		error,
 		resource,
 		accepts: list,
-		extensions,
+		...(extensions && Object.keys(extensions).length ? { extensions: { ...extensions } } : {}),
 	};
-
-	// Surface the fee plan when configured — split out of the price, never marked
-	// up onto the buyer. `null` means no fee applies (see feeSplit).
-	if (feeBps != null && feeTo) {
-		envelope.fee = feeSplit(list[0]?.amount ?? price, feeBps, feeTo);
-	}
-	return envelope;
 }
 
-// ── Fee split ────────────────────────────────────────────────────────────
+// ── fee split ──────────────────────────────────────────────────────────────
 
 /**
- * Split a platform fee OUT of the listed price: `fee = floor(price × bps /
- * 10_000)`, `net = price − fee`. The buyer's total is never marked up — they
- * pay `price`, the creator nets `net`, the treasury receives `fee`. Returns
- * `null` when no fee applies (rate 0, no recipient, or a sub-atomic fee) so the
- * creator receives the whole price. `bps` is clamped to `[0, MAX_FEE_BPS]`.
- * Mirrors api/_lib/marketplace-platform-fee.js (resolveMarketplaceFee).
- *
- * @param {bigint|number|string} priceAtomics
- * @param {number} bps
- * @param {string} recipient
- * @returns {{ price: string, net: string, fee: string, bps: number, recipient: string } | null}
+ * Split a platform fee OUT of the listed price: fee = floor(price × bps / 10 000),
+ * net = price − fee. The buyer never pays more than `price`. Returns null when no
+ * fee applies (rate 0, no recipient, or a sub-atomic fee). bps is clamped to
+ * [0, MAX_FEE_BPS]. This is arithmetic only; whether the fee moves on chain
+ * depends on the route's feeMode (see README "Platform fee").
  */
 export function feeSplit(priceAtomics, bps, recipient) {
 	const clamped = clampBps(bps);
 	if (clamped <= 0 || !recipient) return null;
-
 	let price;
 	try {
-		price = BigInt(String(priceAtomics ?? '0').split('.')[0]);
+		price = BigInt(String(priceAtomics ?? '0'));
 	} catch {
 		return null;
 	}
 	if (price <= 0n) return null;
-
 	const fee = (price * BigInt(clamped)) / 10_000n;
-	if (fee <= 0n) return null; // sub-atomic fee — charge nothing, creator keeps all
-
-	return {
-		price: price.toString(),
-		net: (price - fee).toString(),
-		fee: fee.toString(),
-		bps: clamped,
-		recipient,
-	};
+	if (fee <= 0n) return null;
+	return { price: price.toString(), net: (price - fee).toString(), fee: fee.toString(), bps: clamped, recipient };
 }
 
 function clampBps(bps) {
@@ -386,368 +503,331 @@ function clampBps(bps) {
 	return Math.min(Math.floor(n), MAX_FEE_BPS);
 }
 
-// ── Verify / settle ───────────────────────────────────────────────────────
+// ── decoding and local checks ──────────────────────────────────────────────
 
-function decodePaymentHeader(header) {
-	if (!header) {
-		throw new ThreeWsError('X-PAYMENT header is required.', { code: 'payment_required', status: 402 });
-	}
-	let json;
-	try {
-		json = base64Decode(String(header));
-	} catch (err) {
-		throw new ThreeWsError(`X-PAYMENT base64 decode failed: ${err?.message || err}`, { code: 'invalid_payment', status: 400 });
-	}
+function fail(status, code, reason) {
+	return { ok: false, status, code, reason };
+}
+
+/** Decode a PAYMENT-SIGNATURE header into a v2 PaymentPayload, or a failure. */
+export function decodePaymentSignature(header) {
+	if (header == null || header === '') return fail(402, 'payment_required', 'PAYMENT-SIGNATURE header is required');
+	const raw = String(header);
+	if (raw.length > MAX_PAYMENT_HEADER_BYTES) return fail(400, 'invalid_payload', `payment header exceeds ${MAX_PAYMENT_HEADER_BYTES} bytes`);
+	if (!/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) return fail(400, 'invalid_payload', 'payment header is not base64');
 	let payload;
 	try {
-		payload = JSON.parse(json);
-	} catch (err) {
-		throw new ThreeWsError(`X-PAYMENT JSON parse failed: ${err?.message || err}`, { code: 'invalid_payment', status: 400 });
+		payload = JSON.parse(Buffer.from(raw, 'base64').toString('utf8'));
+	} catch {
+		return fail(400, 'invalid_payload', 'payment header is not base64 JSON');
 	}
-	if (!payload || typeof payload !== 'object') {
-		throw new ThreeWsError('X-PAYMENT must decode to a JSON object.', { code: 'invalid_payment', status: 400 });
+	if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return fail(400, 'invalid_payload', 'payment payload must be a JSON object');
+	if (payload.x402Version !== X402_VERSION) {
+		return fail(402, 'invalid_x402_version', `x402Version ${JSON.stringify(payload.x402Version)} is not supported; this resource speaks x402 v2 only`);
 	}
-	return payload;
+	if (!payload.accepted || typeof payload.accepted !== 'object' || !payload.payload || typeof payload.payload !== 'object') {
+		return fail(400, 'invalid_payload', 'payment payload needs `accepted` and `payload` objects');
+	}
+	return { ok: true, paymentPayload: payload };
 }
 
-// Match the decoded payload to one of the offered requirements by network,
-// falling back to the first entry. Mirrors x402-spec.js selectRequirement's
-// non-EVM path (the facilitator does the deep EIP-712/Permit2 matching).
-function selectRequirement(paymentPayload, requirements) {
-	const network = paymentPayload?.network || paymentPayload?.accepted?.network;
-	if (network) {
-		const found = requirements.find((r) => r.network === network);
-		if (!found) {
-			throw new ThreeWsError(`payment network "${network}" is not offered by this resource.`, { code: 'unsupported_network', status: 400 });
-		}
-		return found;
-	}
-	return requirements[0];
-}
-
-async function runVerify({ request, paymentHeader, requirements, signal }) {
-	const all = Array.isArray(requirements) ? requirements : [requirements];
-	const payable = all.filter(Boolean);
-	if (!payable.length) {
-		throw new ThreeWsError('verifyPayment() needs the `requirements` (your accepts[]) to match against.', { code: 'invalid_input' });
-	}
-
-	let paymentPayload;
-	let requirement;
+/**
+ * Seller-side EIP-3009 window check (checklist §3.5, attack A8): reject a
+ * not-yet-valid authorization, an expired one, and one valid for longer than
+ * maxTimeoutSeconds (+30 s slack). The facilitator re-checks on chain.
+ */
+function checkAuthorizationWindow(paymentPayload, requirement, nowSec) {
+	const auth = paymentPayload?.payload?.authorization;
+	if (!auth || !requirement.network.startsWith('eip155:')) return null;
+	let validAfter;
+	let validBefore;
 	try {
-		paymentPayload = decodePaymentHeader(paymentHeader);
-		requirement = selectRequirement(paymentPayload, payable);
-	} catch (err) {
-		// Surface a rejected payment as a structured result (not a throw) plus a
-		// fresh 402 body — `paid()` re-challenges the buyer.
-		return rejected(err, payable);
+		validAfter = BigInt(auth.validAfter ?? 0);
+		validBefore = BigInt(auth.validBefore);
+	} catch {
+		return fail(400, 'invalid_payload', 'authorization validAfter/validBefore are not integers');
 	}
-
-	let result;
-	try {
-		result = await request('/verify', {
-			method: 'POST',
-			body: { x402Version: X402_VERSION, paymentPayload, paymentRequirements: requirement },
-			signal,
-		});
-	} catch (err) {
-		// A facilitator outage is NOT a rejected payment — no funds moved, safe to
-		// retry. Bubble it as a typed error so paid() maps it to 502.
-		throw mapFacilitatorError(err, '/verify');
+	const t = BigInt(nowSec);
+	if (validAfter > t) return fail(402, 'invalid_exact_evm_payload_authorization_valid_after', 'authorization is not valid yet');
+	if (validBefore <= t) return fail(402, 'invalid_exact_evm_payload_authorization_valid_before', 'authorization has expired');
+	const maxEnd = t + BigInt(requirement.maxTimeoutSeconds ?? 60) + BigInt(VALID_BEFORE_SLACK_SECONDS);
+	if (validBefore > maxEnd) {
+		return fail(402, 'invalid_exact_evm_payload_authorization_valid_before', 'authorization validBefore is further out than maxTimeoutSeconds allows');
 	}
-
-	if (!result || result.isValid !== true) {
-		const reason = result?.invalidReason || 'payment rejected by facilitator';
-		return rejected(new ThreeWsError(`payment rejected: ${reason}`, { code: 'invalid_payment', status: 402 }), payable);
-	}
-
-	return {
-		ok: true,
-		payer: result.payer || null,
-		network: requirement.network,
-		amount: requirement.amount,
-		accept: requirement,
-		paymentPayload,
-		requirement,
-		raw: result,
-	};
+	return null;
 }
 
-async function runSettle({ request, verified, signal }) {
-	const paymentPayload = verified?.paymentPayload;
-	const requirement = verified?.requirement || verified?.accept;
-	if (!requirement || !paymentPayload) {
-		throw new ThreeWsError('settlePayment() requires the object returned by verifyPayment().', { code: 'invalid_input' });
-	}
-
-	let result;
-	try {
-		result = await request('/settle', {
-			method: 'POST',
-			body: { x402Version: X402_VERSION, paymentPayload, paymentRequirements: requirement },
-			signal,
-		});
-	} catch (err) {
-		// Verified + work ran, but settlement status is unknown — the caller must
-		// check on-chain before retrying to avoid double-paying.
-		throw mapFacilitatorError(err, '/settle', 'settle_uncertain');
-	}
-
-	if (!result || result.success !== true) {
-		throw new ThreeWsError(`settle failed: ${result?.errorReason || 'unknown reason'}`, { code: 'settle_failed', status: 502, body: result });
-	}
-
-	// Cross-check the facilitator's claimed network/payer against what we verified
-	// (defense-in-depth, mirrors x402-spec.js settlePayment).
-	if (result.network && requirement.network && result.network !== requirement.network) {
-		throw new ThreeWsError(`facilitator /settle network mismatch: requested ${requirement.network}, got ${result.network}.`, { code: 'facilitator_bad_response', status: 502 });
-	}
-	if (verified.payer && result.payer && String(result.payer).toLowerCase() !== String(verified.payer).toLowerCase()) {
-		throw new ThreeWsError(`facilitator /settle payer mismatch: verified ${verified.payer}, settled ${result.payer}.`, { code: 'facilitator_bad_response', status: 502 });
-	}
-
-	return {
-		network: result.network || requirement.network,
-		payer: result.payer || verified.payer || null,
-		transaction: result.transaction || null,
-		raw: result,
-	};
+function payerOf(paymentPayload) {
+	const p = paymentPayload?.payload ?? {};
+	return p.authorization?.from ?? p.permit2Authorization?.from ?? null;
 }
 
-// A rejected (under-paid / malformed / wrong-network) payment → a structured
-// result carrying a fresh 402 body so paid() can re-challenge.
-function rejected(err, requirements) {
-	const code = err?.code || 'payment_required';
-	const status = err?.status === 400 ? 402 : err?.status || 402;
-	return {
-		ok: false,
-		code,
-		status,
-		reason: err?.message || 'payment required',
-		body: {
-			x402Version: X402_VERSION,
-			error: err?.message || 'payment required',
-			accepts: requirements,
-		},
-	};
+function expectedToRequirements(expected) {
+	if (!expected) return [];
+	if (Array.isArray(expected)) return expected.filter(Boolean);
+	if (Array.isArray(expected.accepts)) return expected.accepts;
+	if (Array.isArray(expected.requirements)) return expected.requirements;
+	return [expected];
 }
 
-// A facilitator that is unreachable or 5xx is a transient infra fault, never a
-// rejected payment. `/verify` failures mean no funds moved; `/settle` failures
-// are uncertain (verified + work ran).
-function mapFacilitatorError(err, path, fallbackCode = 'facilitator_unreachable') {
-	if (err instanceof ThreeWsError && err.code !== 'network_error' && err.status && err.status < 500) {
-		return err;
-	}
-	const code = err?.code === 'network_error' ? fallbackCode : (err?.code || fallbackCode);
-	return new ThreeWsError(`facilitator ${path} failed: ${err?.message || err}`, {
-		code: fallbackCode === 'settle_uncertain' ? 'settle_uncertain' : code,
-		status: 502,
-		body: err?.body ?? null,
-	});
-}
+// ── paid() ─────────────────────────────────────────────────────────────────
 
-// ── paid() middleware factory ──────────────────────────────────────────────
+const EXPOSE_HEADERS = 'PAYMENT-REQUIRED, PAYMENT-RESPONSE';
 
-// A tiny adapter layer lets one factory serve Express/Connect/Vercel (`req,res`)
-// AND fetch-style (`Request → Response`) runtimes. The default adapter reads
-// node-style req/res; pass `{ adapter: fetchAdapter }` for the fetch lane.
-
-function buildPaidHandler({ buildChallenge, verifyPayment, settlePayment }, opts = {}, handler) {
+function buildPaidHandler(deps, opts = {}, handler) {
+	const { buildChallengeAsync, verifyPayment, settlePayment, replayStore, supportedKind, now, receipts } = deps;
 	if (typeof handler !== 'function') {
 		throw new ThreeWsError('paid(options, handler) needs a handler function.', { code: 'invalid_input' });
 	}
 	const {
-		price,
-		asset = 'usdc',
-		payTo,
-		network,
-		feeBps = 0,
-		feeTo,
-		feePayer,
-		facilitator,
-		maxTimeoutSeconds,
-		description,
-		serviceName,
-		tags,
-		iconUrl,
-		onSettled,
-		// Response ordering. Default (false) is DELIVER-THEN-SETTLE: run the work,
-		// settle, then flush the response with the X-PAYMENT-RESPONSE receipt
-		// header attached — the buyer never receives the good before the payment
-		// settles. Set `streaming: true` for handlers that must write their own
-		// body (binary download, SSE, res.pipe): settlement runs FIRST and the
-		// receipt header is emitted up-front, so a self-flushing handler is paid
-		// by construction. Mirrors api/_lib/x402-paid-endpoint.js.
-		streaming = false,
-		adapter = nodeAdapter,
+		price, asset = 'usdc', payTo, network, feeBps = 0, feeTo, feeMode, feePayer, maxTimeoutSeconds,
+		description, mimeType, acceptThree, threeAmount, onSettled, streaming = false, adapter = nodeAdapter,
+		resourceUrl: fixedResourceUrl, publicOrigin, extensions,
 	} = opts;
 
-	// Validate the fee config up front: a fee needs both a rate and a recipient,
-	// or it ships inert (rate 0 → no fee, no surprise billing).
+	if (opts.facilitator || opts.facilitatorClient) {
+		throw new ThreeWsError('Pass the facilitator to createX402Server({ facilitator }), then call server.paid(...). A per-route facilitator would bypass the shared replay store.', { code: 'invalid_input' });
+	}
 	if (feeBps > 0 && !feeTo) {
-		throw new ThreeWsError('feeBps > 0 requires feeTo (the fee recipient) — no recipient, no fee.', { code: 'invalid_input' });
+		throw new ThreeWsError('feeBps > 0 requires feeTo (the fee recipient).', { code: 'invalid_input' });
+	}
+	const mode = feeBps > 0 ? (feeMode ?? 'ledger') : null;
+	if (mode && mode !== 'ledger' && mode !== 'split') {
+		throw new ThreeWsError('feeMode must be "ledger" or "split".', { code: 'invalid_input' });
+	}
+	const fee = mode ? { mode, bps: feeBps, to: feeTo } : null;
+
+	// Fail fast on config: build once with a placeholder URL.
+	const probe = buildChallengeEnvelope({ price, asset, payTo, network, feePayer, maxTimeoutSeconds, acceptThree, threeAmount, fee });
+	if (mode === 'split' && probe.accepts.some((a) => !a.network.startsWith('solana:'))) {
+		throw new ThreeWsError('feeMode "split" works on Solana lanes only: EVM `exact` has one payTo, so an EVM fee can only be a ledger entry (feeMode "ledger").', { code: 'invalid_input' });
+	}
+	if (receipts && !fixedResourceUrl && !publicOrigin) {
+		// A signed receipt names the resource URL. Building it from the request's
+		// Host header would let anyone get our signature over a URL of their choosing.
+		throw new ThreeWsError('Signed receipts need a trusted resource URL: pass `resourceUrl` or `publicOrigin` to paid().', { code: 'invalid_input' });
+	}
+	const ttlMs = Math.max(probe.accepts.reduce((m, a) => Math.max(m, a.maxTimeoutSeconds), 0) + VALID_BEFORE_SLACK_SECONDS, MIN_REPLAY_TTL_SECONDS) * 1000;
+
+	let splitChecked = mode !== 'split';
+	async function assertSplitSupported() {
+		if (splitChecked) return;
+		for (const a of probe.accepts) {
+			const kind = await supportedKind(a.network);
+			const max = kind?.extra?.maxSplits;
+			if (!(Number.isInteger(max) && max >= 1)) {
+				throw new ThreeWsError(`feeMode "split": the facilitator does not advertise split support (extra.maxSplits) for ${a.network}. Use feeMode "ledger" or a split-capable facilitator.`, { code: 'split_unsupported', status: 500 });
+			}
+		}
+		splitChecked = true;
 	}
 
-	// One route-scoped server when a custom facilitator is set (reused for both
-	// verify and settle); else the shared default client.
-	const scoped = facilitator ? createX402Server({ facilitator }) : null;
-	const verify = scoped ? scoped.verifyPayment : verifyPayment;
-	const settle = scoped ? scoped.settlePayment : settlePayment;
-
-	async function runSettle(verified) {
-		const receipt = await settle({ verified });
-		if (typeof onSettled === 'function') {
-			try { onSettled(receipt); } catch { /* a webhook/log error must not unsettle a paid call */ }
-		}
-		return receipt;
+	function resourceUrlFor(ctx) {
+		if (fixedResourceUrl) return fixedResourceUrl;
+		if (publicOrigin) return new URL(ctx.path || '/', publicOrigin).toString();
+		return ctx.url;
 	}
 
 	return async function paidHandler(...args) {
 		const ctx = adapter.read(...args);
-		const challengeBody = buildChallenge({
-			price, asset, payTo, network, feePayer, maxTimeoutSeconds,
-			resourceUrl: ctx.url, description, serviceName, tags, iconUrl, feeBps, feeTo,
-		});
-		const accepts = challengeBody.accepts;
-
-		const header = ctx.header('x-payment');
-		if (!header) {
-			return adapter.challenge(ctx, challengeBody, args);
-		}
-
-		// 1 — verify. No work runs unless the payment is valid.
-		const verified = await verify({ paymentHeader: header, requirements: accepts });
-		if (!verified.ok) {
-			return adapter.challenge(ctx, verified.body || challengeBody, args, verified.status || 402);
-		}
-
-		const payment = {
-			payer: verified.payer,
-			network: verified.network,
-			amount: verified.amount,
-			accept: verified.accept,
-		};
-
-		// Streaming (settle-then-stream): settle up-front, emit the receipt header,
-		// then let the handler own the response body. Requires an adapter that can
-		// stream (node); other adapters fall back to deliver-then-settle.
-		if (streaming && typeof adapter.stream === 'function') {
-			const receipt = await runSettle(verified);
-			return adapter.stream(ctx, handler, payment, receipt, args);
-		}
-
-		// 2 — dispatch the work. The adapter buffers any response the handler
-		// writes so nothing reaches the buyer before settlement. A throw here
-		// SKIPS settlement (no funds move on a failed call) and surfaces a 500.
-		let dispatched;
+		let challenge;
 		try {
-			dispatched = await adapter.dispatch(ctx, handler, payment, args);
+			await assertSplitSupported();
+			challenge = await buildChallengeAsync({
+				price, asset, payTo, network, feePayer, maxTimeoutSeconds, acceptThree, threeAmount, fee,
+				resourceUrl: resourceUrlFor(ctx), description, mimeType, extensions,
+			});
 		} catch (err) {
 			return adapter.fail(ctx, err, args);
 		}
-		if (dispatched && dispatched.__handled) return dispatched.value;
+		const accepts = challenge.accepts;
+		const deny = (status, code, reason, settleBody) =>
+			adapter.challenge(ctx, { ...challenge, error: code }, status, settleBody, reason);
 
-		// 3 — settle, AFTER the work succeeded. Settlement is the last step, and
-		// the buffered response is flushed with the receipt header in respond().
-		const receipt = await runSettle(verified);
-		return adapter.respond(ctx, dispatched, receipt, args);
+		const header = ctx.header('payment-signature');
+		if (!header) {
+			if (ctx.header('x-payment')) return deny(402, 'invalid_x402_version', 'X-PAYMENT is x402 v1; send PAYMENT-SIGNATURE (v2)');
+			return deny(402, 'payment_required', 'payment required');
+		}
+
+		// Decode + version check first so the replay key comes from a real payload.
+		const decoded = decodePaymentSignature(header);
+		if (!decoded.ok) return deny(decoded.status, decoded.code, decoded.reason);
+
+		const key = replayKey(decoded.paymentPayload);
+		if (!(await replayStore.reserve(key, ttlMs))) {
+			return deny(402, 'duplicate_payment', 'this payment was already used or is being processed');
+		}
+		let keep = false; // keep the reservation when money may have moved
+		try {
+			const verified = await verifyPayment({ paymentHeader: header, requirements: accepts });
+			if (!verified.ok) return deny(verified.status, verified.code, verified.reason);
+
+			const split = fee ? feeSplit(verified.amount, fee.bps, fee.to) : null;
+			const payment = {
+				payer: verified.payer,
+				network: verified.network,
+				amount: verified.amount,
+				asset: verified.accept.asset,
+				accept: verified.accept,
+				...(split ? { fee: { ...split, mode: fee.mode } } : {}),
+			};
+			const resourceUrl = resourceUrlFor(ctx);
+
+			if (streaming && typeof adapter.stream === 'function') {
+				// Settle-then-stream: the buyer is charged before the handler runs, so a
+				// handler failure after this point is NOT refunded. Opt-in only.
+				let settled;
+				try {
+					settled = await settlePayment({ verified, resourceUrl });
+				} catch (err) {
+					keep = err?.code !== 'settle_failed';
+					return deny(err?.status === 503 ? 503 : 402, err?.code || 'settle_failed', err?.message, err?.body);
+				}
+				keep = true;
+				fire(onSettled, { ...settled, ...(payment.fee ? { fee: payment.fee } : {}) });
+				return adapter.stream(ctx, handler, payment, settled, args);
+			}
+
+			let dispatched;
+			try {
+				dispatched = await adapter.dispatch(ctx, handler, payment, args);
+			} catch (err) {
+				return adapter.fail(ctx, err, args);
+			}
+			if (dispatched.status >= 400) {
+				// The handler answered with an error: do not charge for it.
+				return adapter.release(ctx, dispatched, args);
+			}
+
+			let settled;
+			try {
+				settled = await settlePayment({ verified, resourceUrl });
+			} catch (err) {
+				keep = err?.code !== 'settle_failed';
+				adapter.discard(ctx, dispatched);
+				return deny(err?.status === 503 ? 503 : 402, err?.code || 'settle_failed', err?.message, err?.body);
+			}
+			keep = true;
+			fire(onSettled, { ...settled, ...(payment.fee ? { fee: payment.fee } : {}) });
+			return adapter.respond(ctx, dispatched, settled, args);
+		} finally {
+			if (!keep) await replayStore.release(key);
+		}
 	};
 }
 
-// Node / Express / Vercel adapter: `(req, res)`.
-//
-// The buyer must never receive the good before settlement, and the 200 must
-// carry the base64 X-PAYMENT-RESPONSE receipt. A handler that writes its own
-// response (`res.json`/`res.send`/`res.end`) would flush both problems away, so
-// dispatch() BUFFERS every write; respond() then settles, injects the receipt
-// header, and flushes for real. Handlers may also just RETURN a value — the
-// wrapper serialises it. Streaming handlers opt out via `streaming: true`.
-const nodeAdapter = {
+function fire(cb, receipt) {
+	if (typeof cb !== 'function') return;
+	try {
+		const r = cb(receipt);
+		if (r && typeof r.catch === 'function') r.catch(() => {});
+	} catch {
+		/* a webhook/log error must not unsettle a paid call */
+	}
+}
+
+// ── adapters ───────────────────────────────────────────────────────────────
+
+// Node / Express / Vercel: (req, res). The handler's writes are buffered so
+// nothing reaches the buyer before settlement.
+export const nodeAdapter = {
 	read(req, res) {
-		return {
-			req,
-			res,
-			url: absoluteUrl(req),
-			header: (name) => headerOf(req, name),
-		};
+		return { req, res, url: absoluteUrl(req), path: pathOf(req), header: (name) => headerOf(req, name) };
 	},
-	challenge(ctx, body, _args, status = 402) {
+	challenge(ctx, body, status, settleBody) {
 		const { res } = ctx;
+		if (res.headersSent || res.writableEnded) return undefined;
 		res.statusCode = status;
-		res.setHeader?.('content-type', 'application/json; charset=utf-8');
-		res.setHeader?.('cache-control', 'no-store');
-		// v2: the same envelope ships base64 in the PAYMENT-REQUIRED header so a
-		// Bazaar validator reads discovery off the header during its probe.
-		res.setHeader?.('PAYMENT-REQUIRED', base64Encode(JSON.stringify(body)));
-		res.end?.(JSON.stringify(body));
+		setHeader(res, 'content-type', 'application/json; charset=utf-8');
+		setHeader(res, 'cache-control', 'no-store');
+		setHeader(res, 'access-control-expose-headers', EXPOSE_HEADERS);
+		setHeader(res, 'PAYMENT-REQUIRED', encodePaymentRequiredHeader(body));
+		if (settleBody) setHeader(res, 'PAYMENT-RESPONSE', encodePaymentResponseHeader(settleBody));
+		res.end(JSON.stringify(body));
 		return undefined;
 	},
-	// Run the (req, res, payment) handler with a buffered response so no bytes
-	// reach the buyer until settlement. Captures the handler's return value too,
-	// for handlers that return a value instead of writing.
 	async dispatch(ctx, handler, payment) {
-		ctx._buffer = bufferNodeResponse(ctx.res);
-		const value = await handler(ctx.req, ctx.res, payment);
-		return { __handled: false, value };
+		const buffer = bufferNodeResponse(ctx.res);
+		ctx._buffer = buffer;
+		let value;
+		try {
+			value = await handler(ctx.req, ctx.res, payment);
+		} catch (err) {
+			buffer.restore();
+			throw err;
+		}
+		return { value, status: ctx.res.statusCode || 200 };
 	},
-	respond(ctx, dispatched, receipt) {
+	release(ctx, dispatched) {
+		const buffer = ctx._buffer;
+		if (buffer.ended) {
+			buffer.flush({});
+		} else {
+			buffer.restore();
+			ctx.res.end(serialise(dispatched.value));
+		}
+		return undefined;
+	},
+	discard(ctx) {
+		const buffer = ctx._buffer;
+		if (buffer) buffer.restore();
+		// Drop anything the handler queued; the 402 that follows replaces it.
+		try { for (const h of ctx.res.getHeaderNames?.() ?? []) ctx.res.removeHeader(h); } catch { /* ignore */ }
+		ctx.res.statusCode = 402;
+	},
+	respond(ctx, dispatched, settled) {
 		const { res } = ctx;
 		const buffer = ctx._buffer;
-		const receiptHeader = base64Encode(JSON.stringify(receipt));
-
-		// Write-style handler (Express res.json/send/end): flush the buffered
-		// response with the receipt header injected ahead of the real end().
-		if (buffer && buffer.ended) {
-			buffer.flush({ 'X-PAYMENT-RESPONSE': receiptHeader });
-			return receipt;
+		const extra = {
+			'PAYMENT-RESPONSE': encodePaymentResponseHeader(settled),
+			'access-control-expose-headers': EXPOSE_HEADERS,
+		};
+		if (buffer.ended) {
+			buffer.flush(extra);
+			return settled;
 		}
-
-		// Return-value handler: the handler returned a value without writing.
-		// Serialise it as JSON with the receipt header. Restore the real methods
-		// first so our end() below actually flushes.
-		if (buffer) buffer.restore();
-		const value = dispatched?.value;
-		const body = value === undefined ? { ok: true } : value;
-		if (!res.statusCode || res.statusCode === 200) res.statusCode = 200;
-		try { res.setHeader?.('content-type', 'application/json; charset=utf-8'); } catch { /* headers sent */ }
-		try { res.setHeader?.('X-PAYMENT-RESPONSE', receiptHeader); } catch { /* headers sent */ }
-		res.end?.(typeof body === 'string' ? body : JSON.stringify(body));
-		return receipt;
+		buffer.restore();
+		for (const [k, v] of Object.entries(extra)) setHeader(res, k, v);
+		if (!res.statusCode) res.statusCode = 200;
+		setHeader(res, 'content-type', 'application/json; charset=utf-8');
+		res.end(serialise(dispatched.value));
+		return settled;
 	},
-	// settle-then-stream: settlement already ran; attach the receipt header
-	// up-front, then hand the raw response to the (self-flushing) handler.
-	async stream(ctx, handler, payment, receipt) {
+	async stream(ctx, handler, payment, settled) {
 		const { res } = ctx;
-		try { res.setHeader?.('X-PAYMENT-RESPONSE', base64Encode(JSON.stringify(receipt))); } catch { /* headers sent */ }
+		setHeader(res, 'PAYMENT-RESPONSE', encodePaymentResponseHeader(settled));
+		setHeader(res, 'access-control-expose-headers', EXPOSE_HEADERS);
 		await handler(ctx.req, ctx.res, payment);
-		return receipt;
+		return settled;
 	},
-	// The work threw AFTER a valid payment but BEFORE settlement — no funds
-	// moved. Discard any buffered partial output and return a clean 500 so the
-	// buyer can retry (their payment authorization is still spendable).
 	fail(ctx, err) {
 		const { res } = ctx;
-		const buffer = ctx._buffer;
-		if (buffer) buffer.restore();
-		if (res && !res.writableEnded) {
-			res.statusCode = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
-			try { res.setHeader?.('content-type', 'application/json; charset=utf-8'); } catch { /* headers sent */ }
-			res.end?.(JSON.stringify({ error: err?.code || 'handler_error', message: err?.message || 'the paid work failed; payment was not settled' }));
+		if (ctx._buffer) ctx._buffer.restore();
+		if (res && !res.writableEnded && !res.headersSent) {
+			res.statusCode = err?.status >= 400 && err.status < 600 ? err.status : 500;
+			setHeader(res, 'content-type', 'application/json; charset=utf-8');
+			res.end(JSON.stringify({ error: err?.code || 'handler_error', message: err?.message || 'the paid work failed; payment was not settled' }));
 		}
 		return undefined;
 	},
 };
 
-// Wrap a Node ServerResponse so writes are captured instead of flushed. Returns
-// a controller: `ended` reflects whether the handler called end(); `flush(extra)`
-// restores the real methods, sets `extra` headers, and emits the buffered body;
-// `restore()` puts the real methods back without flushing.
+function serialise(value) {
+	if (value === undefined) return JSON.stringify({ ok: true });
+	if (typeof value === 'string' || value instanceof Uint8Array) return value;
+	return JSON.stringify(value);
+}
+
+function setHeader(res, k, v) {
+	try { res.setHeader?.(k, v); } catch { /* headers already sent */ }
+}
+
+// Capture a ServerResponse's writes instead of sending them.
 function bufferNodeResponse(res) {
 	const orig = { write: res.write, end: res.end, writeHead: res.writeHead };
 	const chunks = [];
-	const state = { ended: false, pendingCb: null };
-
+	const state = { ended: false, cb: null };
 	res.write = function bufferedWrite(chunk, enc, cb) {
 		if (chunk) chunks.push(toBuffer(chunk, typeof enc === 'string' ? enc : undefined));
 		const done = typeof enc === 'function' ? enc : cb;
@@ -757,37 +837,28 @@ function bufferNodeResponse(res) {
 	res.end = function bufferedEnd(chunk, enc, cb) {
 		if (chunk && typeof chunk !== 'function') chunks.push(toBuffer(chunk, typeof enc === 'string' ? enc : undefined));
 		state.ended = true;
-		state.pendingCb = typeof chunk === 'function' ? chunk : typeof enc === 'function' ? enc : typeof cb === 'function' ? cb : null;
+		state.cb = typeof chunk === 'function' ? chunk : typeof enc === 'function' ? enc : typeof cb === 'function' ? cb : null;
 		return res;
 	};
-	// Capture an explicit status (and any header map) from writeHead without
-	// sending it; headers flush together at real end().
 	res.writeHead = function bufferedWriteHead(status, ...rest) {
 		if (typeof status === 'number') res.statusCode = status;
-		const headerMap = rest.find((r) => r && typeof r === 'object' && !Array.isArray(r));
-		if (headerMap && typeof res.setHeader === 'function') {
-			for (const [k, v] of Object.entries(headerMap)) { try { res.setHeader(k, v); } catch { /* ignore */ } }
-		}
+		const map = rest.find((r) => r && typeof r === 'object' && !Array.isArray(r));
+		if (map) for (const [k, v] of Object.entries(map)) setHeader(res, k, v);
 		return res;
 	};
-
 	function restore() {
 		res.write = orig.write;
 		res.end = orig.end;
 		res.writeHead = orig.writeHead;
 	}
-
 	return {
 		get ended() { return state.ended; },
 		restore,
 		flush(extraHeaders) {
 			restore();
-			if (extraHeaders && typeof res.setHeader === 'function') {
-				for (const [k, v] of Object.entries(extraHeaders)) { try { res.setHeader(k, v); } catch { /* headers sent */ } }
-			}
-			const body = chunks.length ? Buffer.concat(chunks) : undefined;
-			if (typeof orig.end === 'function') orig.end.call(res, body);
-			if (state.pendingCb) { try { state.pendingCb(); } catch { /* callback error is not ours to own */ } }
+			for (const [k, v] of Object.entries(extraHeaders || {})) setHeader(res, k, v);
+			orig.end.call(res, chunks.length ? Buffer.concat(chunks) : undefined);
+			if (state.cb) { try { state.cb(); } catch { /* not ours */ } }
 		},
 	};
 }
@@ -798,90 +869,76 @@ function toBuffer(chunk, enc) {
 	return Buffer.from(String(chunk), enc || 'utf8');
 }
 
-// Fetch-style adapter: `(request) => Response`. The handler receives
-// `(request, payment)` and returns a `Response` (or a plain object → JSON).
+// Fetch-style: (Request) → Response. The handler gets (request, payment) and
+// returns a Response or a JSON-able value.
 export const fetchAdapter = {
 	read(request) {
-		return {
-			request,
-			url: request?.url || null,
-			header: (name) => request?.headers?.get?.(name) ?? null,
-		};
+		let path = '/';
+		try { const u = new URL(request.url); path = u.pathname + u.search; } catch { /* keep "/" */ }
+		return { request, url: request?.url || '', path, header: (name) => request?.headers?.get?.(name) ?? null };
 	},
-	challenge(_ctx, body, _args, status = 402) {
-		return jsonResponse(body, status, {
+	challenge(_ctx, body, status, settleBody) {
+		const headers = {
 			'cache-control': 'no-store',
-			'PAYMENT-REQUIRED': base64Encode(JSON.stringify(body)),
-		});
+			'access-control-expose-headers': EXPOSE_HEADERS,
+			'PAYMENT-REQUIRED': encodePaymentRequiredHeader(body),
+		};
+		if (settleBody) headers['PAYMENT-RESPONSE'] = encodePaymentResponseHeader(settleBody);
+		return jsonResponse(body, status, headers);
 	},
 	async dispatch(ctx, handler, payment) {
 		const value = await handler(ctx.request, payment);
-		// The fetch handler returns its result; we settle, then attach the receipt
-		// header to the Response in respond().
-		return { __handled: false, value };
+		const status = value instanceof Response ? value.status : 200;
+		return { value, status };
 	},
-	respond(_ctx, dispatched, receipt) {
-		const value = dispatched?.value;
-		const headers = { 'X-PAYMENT-RESPONSE': base64Encode(JSON.stringify(receipt)) };
-		if (value && typeof value === 'object' && typeof value.headers?.set === 'function') {
-			// It's a Response — clone and add the receipt header.
+	release(_ctx, dispatched) {
+		return dispatched.value instanceof Response ? dispatched.value : jsonResponse(dispatched.value ?? {}, dispatched.status);
+	},
+	discard(_ctx, dispatched) {
+		if (dispatched?.value instanceof Response) dispatched.value.body?.cancel?.().catch?.(() => {});
+	},
+	respond(_ctx, dispatched, settled) {
+		const value = dispatched.value;
+		const add = {
+			'PAYMENT-RESPONSE': encodePaymentResponseHeader(settled),
+			'access-control-expose-headers': EXPOSE_HEADERS,
+		};
+		if (value instanceof Response) {
 			const res = new Response(value.body, value);
-			res.headers.set('X-PAYMENT-RESPONSE', headers['X-PAYMENT-RESPONSE']);
+			for (const [k, v] of Object.entries(add)) res.headers.set(k, v);
 			return res;
 		}
-		return jsonResponse(value ?? { ok: true }, 200, headers);
+		return jsonResponse(value ?? { ok: true }, 200, add);
 	},
-	// The work threw after a valid payment but before settlement — no funds
-	// moved. Return a clean 500 so the buyer can retry.
 	fail(_ctx, err) {
-		const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
+		const status = err?.status >= 400 && err.status < 600 ? err.status : 500;
 		return jsonResponse({ error: err?.code || 'handler_error', message: err?.message || 'the paid work failed; payment was not settled' }, status);
 	},
 };
 
-// ── small helpers ──────────────────────────────────────────────────────────
-
 function headerOf(req, name) {
-	if (!req) return null;
-	const h = req.headers;
+	const h = req?.headers;
 	if (!h) return null;
 	if (typeof h.get === 'function') return h.get(name) ?? null;
-	return h[name] ?? h[name.toLowerCase()] ?? null;
+	const v = h[name] ?? h[name.toLowerCase()];
+	return Array.isArray(v) ? v[0] : v ?? null;
 }
 
+function pathOf(req) {
+	const u = req?.originalUrl || req?.url || '/';
+	if (/^https?:\/\//.test(u)) { try { const x = new URL(u); return x.pathname + x.search; } catch { return '/'; } }
+	return u;
+}
+
+// Used only when neither resourceUrl nor publicOrigin is configured (no
+// receipts): the URL shown in the challenge. Host comes from the request.
 function absoluteUrl(req) {
-	if (!req) return null;
-	if (typeof req.url === 'string' && /^https?:\/\//.test(req.url)) return req.url;
+	if (typeof req?.url === 'string' && /^https?:\/\//.test(req.url)) return req.url;
 	const host = headerOf(req, 'host') || 'localhost';
 	const proto = headerOf(req, 'x-forwarded-proto') || 'https';
-	const path = req.url || '/';
-	return `${proto}://${host}${path}`;
+	return `${proto}://${host}${pathOf(req)}`;
 }
 
-function jsonResponse(body, status, headers) {
-	return new Response(JSON.stringify(body), {
-		status,
-		headers: { 'content-type': 'application/json; charset=utf-8', ...headers },
-	});
-}
-
-function base64Encode(str) {
-	if (typeof Buffer !== 'undefined') return Buffer.from(str, 'utf8').toString('base64');
-	// Browser/Workers fallback.
-	return btoa(unescape(encodeURIComponent(str)));
-}
-
-function base64Decode(str) {
-	if (typeof Buffer !== 'undefined') return Buffer.from(str, 'base64').toString('utf8');
-	return decodeURIComponent(escape(atob(str)));
-}
-
-// Normalize the `expected` argument (an accepts[] array, a challenge envelope,
-// a { requirements } wrapper, or a single accept) into a flat requirements[].
-function expectedToRequirements(expected) {
-	if (!expected) return [];
-	if (Array.isArray(expected)) return expected;
-	if (Array.isArray(expected.accepts)) return expected.accepts;
-	if (Array.isArray(expected.requirements)) return expected.requirements;
-	return [expected];
+function jsonResponse(body, status, headers = {}) {
+	return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', ...headers } });
 }
